@@ -1,32 +1,134 @@
-name: Build Arcanum Magic II (NeoForge 1.21.1)
+name: Build Arcanum Magic Mod
 
 on:
   push:
     branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+    timeout-minutes: 25
 
-      - name: Set up JDK 21
+    env:
+      GRADLE_OPTS: "-Xmx3g -Dfile.encoding=UTF-8"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Java 21
         uses: actions/setup-java@v4
         with:
-          java-version: '21'
           distribution: 'temurin'
+          java-version: '21'
 
-      - name: Setup Gradle
+      - name: Set up Gradle 8.10.2
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.10.2'
 
-      - name: Build Mod JAR
-        run: gradle build --no-daemon
+      - name: Find and unpack mod archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf _mod_unpack
+          mkdir -p _mod_unpack
+
+          if [ -f "settings.gradle" ] || [ -f "settings.gradle.kts" ] || [ -f "build.gradle" ] || [ -f "build.gradle.kts" ]; then
+            echo "Gradle project already in repository root."
+            echo "MOD_DIR=$PWD" >> "$GITHUB_ENV"
+          else
+            ZIP_FILE=""
+            if [ -f "arcanummagic-neoforge-1.21.1-v3.zip" ]; then
+              ZIP_FILE="arcanummagic-neoforge-1.21.1-v3.zip"
+            else
+              ZIP_FILE=$(find . -maxdepth 2 -type f -name "*.zip" | head -n 1 || true)
+            fi
+
+            if [ -z "$ZIP_FILE" ]; then
+              echo "::error::No Gradle files and no .zip archive found in repository."
+              ls -la
+              exit 1
+            fi
+
+            echo "Unpacking $ZIP_FILE ..."
+            python3 - "$ZIP_FILE" << 'EOF'
+          import os, sys, zipfile
+          zip_path = sys.argv[1]
+          out_dir = "_mod_unpack"
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              for info in zf.infolist():
+                  name = info.filename.replace("\\", "/")
+                  if name.startswith("/") or ".." in name.split("/"):
+                      continue
+                  target = os.path.join(out_dir, name)
+                  if name.endswith("/"):
+                      os.makedirs(target, exist_ok=True)
+                  else:
+                      os.makedirs(os.path.dirname(target), exist_ok=True)
+                      with zf.open(info) as src, open(target, "wb") as dst:
+                          dst.write(src.read())
+          EOF
+
+            FOUND_SETTINGS=$(find _mod_unpack -maxdepth 4 \( -name "settings.gradle" -o -name "settings.gradle.kts" \) | awk '{ print length, $0 }' | sort -n | head -n 1 | cut -d" " -f2- || true)
+            if [ -n "$FOUND_SETTINGS" ]; then
+              BUILD_FILE="$FOUND_SETTINGS"
+            else
+              BUILD_FILE=$(find _mod_unpack -maxdepth 4 \( -name "build.gradle" -o -name "build.gradle.kts" \) | awk '{ print length, $0 }' | sort -n | head -n 1 | cut -d" " -f2- || true)
+            fi
+
+            if [ -z "$BUILD_FILE" ]; then
+              echo "::error::Archive unpacked, but no settings.gradle or build.gradle found inside."
+              find _mod_unpack -maxdepth 3
+              exit 1
+            fi
+
+            MOD_DIR="$(cd "$(dirname "$BUILD_FILE")" && pwd)"
+            echo "Found Gradle project at: $MOD_DIR"
+            echo "MOD_DIR=$MOD_DIR" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build JAR with Gradle
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$MOD_DIR"
+          ls -la
+          if [ -f "gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            sed -i 's/\r$//' gradlew
+            chmod +x gradlew
+            ./gradlew build --no-daemon --stacktrace
+          else
+            gradle build --no-daemon --stacktrace
+          fi
+
+      - name: Collect built JAR files
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/_artifacts"
+          rm -rf "$OUT"
+          mkdir -p "$OUT"
+          find "$MOD_DIR/build/libs" -maxdepth 1 -type f -name "*.jar" ! -name "*-sources.jar" ! -name "*-javadoc.jar" -exec cp {} "$OUT/" \;
+          if [ -z "$(ls -A "$OUT")" ]; then
+            echo "::warning::No main JAR found; copying all JARs from build/libs."
+            find "$MOD_DIR/build/libs" -maxdepth 1 -type f -name "*.jar" -exec cp {} "$OUT/" \;
+          fi
+          ls -lh "$OUT"
+          if [ -z "$(ls -A "$OUT")" ]; then
+            echo "::error::No JAR files were produced in $MOD_DIR/build/libs."
+            exit 1
+          fi
 
       - name: Upload JAR artifact
         uses: actions/upload-artifact@v4
         with:
-          name: arcanummagic-neoforge-1.21.1-v3
-          path: build/libs/*.jar
+          name: arcanum-magic-neoforge-1.21.1-jar
+          path: _artifacts/*.jar
+          if-no-files-found: error
